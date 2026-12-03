@@ -1,7 +1,13 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { AppError } from '../errors.js';
 
-const PREFERRED_FLASH_MODELS = ['gemini-3-flash-preview', 'gemini-2.5-flash-lite'];
+const PREFERRED_FLASH_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-3.7-flash',
+  'gemini-3.8-flash',
+  'gemini-3-flash-preview',
+];
 const GEMINI_MODELS_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models';
 
 let cachedClient = null;
@@ -61,14 +67,74 @@ export async function discoverAvailableFlashModels(apiKey, fetchImpl = fetch) {
 }
 
 function buildModelConfig(model, baseConfig) {
-  const thinkingConfig = model.includes('gemini-3')
-    ? { thinkingLevel: ThinkingLevel.MINIMAL }
-    : { thinkingBudget: 0 };
+  if (model === 'gemini-3-flash-preview') {
+    return {
+      ...baseConfig,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+    };
+  }
+  if (model === 'gemini-2.5-flash') {
+    return {
+      ...baseConfig,
+      thinkingConfig: { thinkingBudget: 0 },
+    };
+  }
+  return { ...baseConfig };
+}
 
-  return {
-    ...baseConfig,
-    thinkingConfig,
-  };
+function shouldFallbackToNextModel(error) {
+  if (!error) return false;
+  if (isModelNotFoundError(error)) return true;
+  const code = Number(error.status ?? error.statusCode ?? error.code ?? 0);
+  if ([400, 408, 429, 500, 502, 503, 504].includes(code)) return true;
+  const msg = String(error.message ?? '').toLowerCase();
+  return (
+    msg.includes('timeout') ||
+    msg.includes('aborted') ||
+    msg.includes('fetch failed') ||
+    msg.includes('invalid_argument') ||
+    msg.includes('unavailable') ||
+    msg.includes('overloaded') ||
+    msg.includes('deadline') ||
+    msg.includes('resource_exhausted')
+  );
+}
+
+async function generateContentWithTimeout(ai, model, contents, config, timeoutMs) {
+  async function attemptCall(includeThinking) {
+    const controller = new AbortController();
+    let timerId;
+    const timeoutPromise = new Promise((_, reject) => {
+      timerId = setTimeout(() => {
+        controller.abort();
+        reject(new Error(`Model ${model} timeout after ${timeoutMs}ms`));
+      }, timeoutMs);
+    });
+
+    const base = includeThinking ? buildModelConfig(model, config) : { ...config };
+    const modelConfig = {
+      ...base,
+      abortSignal: controller.signal,
+    };
+
+    return Promise.race([
+      ai.models.generateContent({
+        model,
+        contents,
+        config: modelConfig,
+      }),
+      timeoutPromise,
+    ]).finally(() => clearTimeout(timerId));
+  }
+
+  try {
+    return await attemptCall(true);
+  } catch (err) {
+    if (String(err?.message ?? '').toLowerCase().includes('thinking')) {
+      return attemptCall(false);
+    }
+    throw err;
+  }
 }
 
 export async function generateWithFlashFallback({
@@ -83,15 +149,13 @@ export async function generateWithFlashFallback({
 
   for (const model of PREFERRED_FLASH_MODELS) {
     triedModels.add(model);
+    const timeoutMs = model.includes('preview') ? 22000 : 35000;
     try {
-      return await ai.models.generateContent({
-        model,
-        contents,
-        config: buildModelConfig(model, config),
-      });
+      return await generateContentWithTimeout(ai, model, contents, config, timeoutMs);
     } catch (error) {
       lastError = error;
-      if (!isModelNotFoundError(error)) {
+      console.warn(`[Gemini Fallback] ${model} failed (${error.message}), trying next flash model...`);
+      if (!shouldFallbackToNextModel(error)) {
         throw error;
       }
     }
@@ -105,14 +169,10 @@ export async function generateWithFlashFallback({
     if (triedModels.has(model)) continue;
     triedModels.add(model);
     try {
-      return await ai.models.generateContent({
-        model,
-        contents,
-        config: buildModelConfig(model, config),
-      });
+      return await generateContentWithTimeout(ai, model, contents, config, 30000);
     } catch (error) {
       lastError = error;
-      if (!isModelNotFoundError(error)) {
+      if (!shouldFallbackToNextModel(error)) {
         throw error;
       }
     }
@@ -147,30 +207,36 @@ const recommendationResponseSchema = {
           description:
             '2 to 3 complete sentences in natural Indonesian describing the musical mood, micro-genre texture, tempo, instrumentation, and atmosphere of the playlist. Never truncate.',
         },
+        estimatedAudioProfile: {
+          type: Type.OBJECT,
+          description:
+            'Estimated average audio profile of the playlist on 0.0-1.0 scale and BPM tempo (used as fallback when external audio feature APIs are unavailable).',
+          properties: {
+            energy: { type: Type.NUMBER },
+            valence: { type: Type.NUMBER },
+            danceability: { type: Type.NUMBER },
+            acousticness: { type: Type.NUMBER },
+            instrumentalness: { type: Type.NUMBER },
+            tempo: { type: Type.NUMBER },
+          },
+          required: [
+            'energy',
+            'valence',
+            'danceability',
+            'acousticness',
+            'instrumentalness',
+            'tempo',
+          ],
+        },
       },
-      required: ['mood', 'dominantSubGenres', 'genres', 'summary'],
+      required: ['mood', 'dominantSubGenres', 'genres', 'summary', 'estimatedAudioProfile'],
     },
     sourceTrackClassifications: {
       type: Type.ARRAY,
       description:
-        'Concise micro-genre and language tag for each analyzed track in the source playlist.',
+        'Compact pipe-delimited classification string per source track in exact format "trackNumber|subGenre|lang", e.g. "1|shoegaze|en" or "2|indonesian indie|id".',
       items: {
-        type: Type.OBJECT,
-        properties: {
-          trackNumber: {
-            type: Type.INTEGER,
-            description: '1-based index of the source track',
-          },
-          subGenre: {
-            type: Type.STRING,
-            description: 'Concise 1 to 3 word micro-genre tag, e.g. shoegaze or dream pop',
-          },
-          language: {
-            type: Type.STRING,
-            description: 'Exact code: "id" for Indonesian or "en" for English/International',
-          },
-        },
-        required: ['trackNumber', 'subGenre', 'language'],
+        type: Type.STRING,
       },
     },
     recommendationsIndonesia: {
@@ -289,6 +355,29 @@ function normalizeLanguageCode(rawLang) {
   return 'en';
 }
 
+function parseSourceClassificationEntry(entry) {
+  if (typeof entry === 'string') {
+    const parts = entry.split('|').map((p) => p.trim());
+    const trackNumber = Number.parseInt(parts[0], 10);
+    if (!Number.isInteger(trackNumber) || trackNumber < 1) return null;
+    return {
+      trackNumber,
+      subGenre: sanitizeCopy(parts[1] ?? ''),
+      language: normalizeLanguageCode(parts[2] ?? 'en'),
+    };
+  }
+
+  if (entry && Number.isInteger(entry.trackNumber)) {
+    return {
+      trackNumber: entry.trackNumber,
+      subGenre: sanitizeCopy(entry.subGenre) || '',
+      language: normalizeLanguageCode(entry.language),
+    };
+  }
+
+  return null;
+}
+
 export async function generatePlaylistRecommendations({
   playlistInfo,
   tracks,
@@ -303,8 +392,8 @@ export async function generatePlaylistRecommendations({
   const { ai, apiKey } = getGeminiConfig();
   const indoTarget = languageSplit?.indonesia ?? Math.ceil(limit / 2);
   const intlTarget = languageSplit?.internasional ?? Math.max(1, limit - indoTarget);
-  const indoAsk = Math.min(indoTarget + 5, 16);
-  const intlAsk = Math.min(intlTarget + 5, 16);
+  const indoAsk = Math.min(indoTarget + 3, 14);
+  const intlAsk = Math.min(intlTarget + 3, 15);
 
   const trackLines = tracks
     .slice(0, 100)
@@ -401,7 +490,7 @@ export async function generatePlaylistRecommendations({
     '1. Tentukan mood utama yang ringkas (2 sampai 4 kata, contoh: "Hazy Shoegaze Reverie" atau "Melancholic Dream Pop").',
     '2. Tentukan 3 sampai 6 "dominantSubGenres" spesifik (contoh: "indonesian shoegaze", "shoegaze", "dream pop", "nu gaze", "indonesian indie") serta maksimal 4 label genre ringkas.',
     '3. Tulis ringkasan utuh sepanjang 2 sampai 3 kalimat lengkap dalam bahasa Indonesia yang menjelaskan karakter sub-genre, tekstur instrumen, tempo, dan suasana playlist.',
-    '4. Isi "sourceTrackClassifications" untuk setiap lagu playlist asal (nomor urut, label subGenre singkat 1-3 kata, dan language "id" untuk lagu Indonesia atau "en" untuk Inggris/Internasional).',
+    '4. Isi "sourceTrackClassifications" dalam format string ringkas "nomor|subGenre singkat|id_atau_en" untuk setiap lagu playlist asal (contoh: "1|shoegaze|en", "2|indonesian pop|id").',
     `5. REKOMENDASI TERPISAH BERDASARKAN BAHASA (ANTI-NYASAR):`,
     `   - "recommendationsIndonesia": rekomendasikan tepat ${indoAsk} lagu BERBAHASA INDONESIA yang nyata di Spotify dan berada tepat pada garis keturunan micro-genre dominan playlist.`,
     `   - "recommendationsInternasional": rekomendasikan tepat ${intlAsk} lagu BERBAHASA INGGRIS / INTERNASIONAL yang nyata di Spotify dan berada tepat pada garis keturunan micro-genre dominan playlist.`,
@@ -491,14 +580,11 @@ export async function generatePlaylistRecommendations({
       dominantSubGenres: dominantSubGenres.length > 0 ? dominantSubGenres : genres,
       genres,
       summary: sanitizeCopy(parsed.vibeAnalysis.summary),
+      estimatedAudioProfile: parsed.vibeAnalysis.estimatedAudioProfile ?? null,
     },
     sourceTrackClassifications: rawSourceClassifications
-      .filter((item) => Number.isInteger(item?.trackNumber))
-      .map((item) => ({
-        trackNumber: item.trackNumber,
-        subGenre: sanitizeCopy(item.subGenre) || '',
-        language: normalizeLanguageCode(item.language),
-      })),
+      .map(parseSourceClassificationEntry)
+      .filter(Boolean),
     recommendationsIndonesia: normalizeRecs(rawIndoRecs, 'id'),
     recommendationsInternasional: normalizeRecs(rawIntlRecs, 'en'),
     outliers: rawOutliers

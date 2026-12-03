@@ -61,6 +61,20 @@ export function TrackDetailColumn({
     }
 
     const cacheKey = `${track.title.toLowerCase()}::${String(track.artist ?? '').toLowerCase()}`;
+    if (
+      track.lyrics &&
+      (track.lyrics.syncedLyrics || track.lyrics.plainLyrics || track.lyrics.instrumental)
+    ) {
+      lyricsMemoryCache.set(cacheKey, track.lyrics);
+      setLyricsState({
+        status: 'ready',
+        plainLyrics: track.lyrics.plainLyrics ?? null,
+        syncedLyrics: track.lyrics.syncedLyrics ?? null,
+        instrumental: Boolean(track.lyrics.instrumental),
+      });
+      return;
+    }
+
     if (lyricsMemoryCache.has(cacheKey)) {
       setLyricsState({
         status: 'ready',

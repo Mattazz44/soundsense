@@ -1,19 +1,23 @@
-import 'dotenv/config';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import cors from 'cors';
+import dotenv from 'dotenv';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import { AppError } from './errors.js';
 import {
   computePlaylistAudioProfile,
   detectStatisticalOutliers,
+  ensureAudioProfileWithFallback,
+  estimateTrackAudioFeatures,
   fetchAudioFeaturesByIds,
   fetchReccoBeatsSeedCandidates,
   scoreTrackAgainstProfile,
   selectCoreSeedTrackIds,
 } from './services/audioAnalysisService.js';
+
+dotenv.config({ path: fileURLToPath(new URL('../.env', import.meta.url)) });
 import { generatePlaylistRecommendations } from './services/geminiService.js';
-import { getTrackLyrics } from './services/lyricsService.js';
+import { getTrackLyrics, prefetchTracksLyrics } from './services/lyricsService.js';
 import {
   classifyTrackLanguage,
   computeSubGenreAlignment,
@@ -24,6 +28,7 @@ import {
 import {
   enrichRecommendations,
   extractPlaylistId,
+  fetchItunesPreviewUrl,
   getPlaylistWithTracks,
   searchMicroGenreTracks,
   spotifySafeFetch,
@@ -324,12 +329,25 @@ app.post('/api/recommend', recommendLimiter, async (req, res, next) => {
       classByTrackNumber.set(item.trackNumber, item);
     }
 
+    const effectiveAudioProfile = ensureAudioProfileWithFallback({
+      tracks,
+      featuresById,
+      rawProfile: audioProfile,
+      classByTrackNumber,
+      aiEstimatedCentroid: aiResult.vibeAnalysis.estimatedAudioProfile,
+      dominantSubGenres,
+    });
+
+    const effectiveStatisticalOutliers = audioProfile.hasAudioProfile
+      ? statisticalOutliers
+      : detectStatisticalOutliers(tracks, featuresById, effectiveAudioProfile);
+
     let indoTrackCount = 0;
     let intlTrackCount = 0;
     const enrichedSourceTracks = tracks.map((track, idx) => {
       const trackNumber = idx + 1;
       const features = track.id ? featuresById.get(track.id) : null;
-      const metrics = features ? scoreTrackAgainstProfile(features, audioProfile) : null;
+      const metrics = features ? scoreTrackAgainstProfile(features, effectiveAudioProfile) : null;
       const primaryArtist = String(track.artist ?? '').split(',')[0]?.trim().toLowerCase();
       const artistMeta = artistMetaByName.get(primaryArtist);
       const aiClass = classByTrackNumber.get(trackNumber);
@@ -365,31 +383,35 @@ app.post('/api/recommend', recommendLimiter, async (req, res, next) => {
       enrichRecommendations(
         aiResult.recommendationsIndonesia,
         tracks,
-        finalLanguageSplit.indonesia + 4,
+        finalLanguageSplit.indonesia + 3,
         {
-          audioProfile,
+          audioProfile: effectiveAudioProfile,
           dominantSubGenres,
           fetchFeaturesFn: fetchAudioFeaturesByIds,
+          estimateFeaturesFn: estimateTrackAudioFeatures,
           scoreFn: scoreTrackAgainstProfile,
           subGenreAlignFn: computeSubGenreAlignment,
           classifyLangFn: classifyTrackLanguage,
           artistMetaByName,
           targetLanguage: 'id',
+          deferPreviewLookup: true,
         }
       ),
       enrichRecommendations(
         aiResult.recommendationsInternasional,
         tracks,
-        finalLanguageSplit.internasional + 4,
+        finalLanguageSplit.internasional + 3,
         {
-          audioProfile,
+          audioProfile: effectiveAudioProfile,
           dominantSubGenres,
           fetchFeaturesFn: fetchAudioFeaturesByIds,
+          estimateFeaturesFn: estimateTrackAudioFeatures,
           scoreFn: scoreTrackAgainstProfile,
           subGenreAlignFn: computeSubGenreAlignment,
           classifyLangFn: classifyTrackLanguage,
           artistMetaByName,
           targetLanguage: 'en',
+          deferPreviewLookup: true,
         }
       ),
     ]);
@@ -423,8 +445,42 @@ app.post('/api/recommend', recommendLimiter, async (req, res, next) => {
       );
     }
 
+    // Parallel final stage: fetch missing 30s previews & synced lyrics concurrently with a strict 3.5s ceiling per request.
+    const allFinalRecs = [...indoRecs, ...intlRecs];
+    const [previewSettled, lyricsList] = await Promise.all([
+      Promise.allSettled(
+        allFinalRecs.map((track) => {
+          if (track.previewUrl) {
+            return Promise.resolve(track.previewUrl);
+          }
+          let timerId;
+          const timeoutPromise = new Promise((resolve) => {
+            timerId = setTimeout(() => resolve(null), 3500);
+          });
+          return Promise.race([
+            fetchItunesPreviewUrl(track.title, track.artist, 3400),
+            timeoutPromise,
+          ]).finally(() => clearTimeout(timerId));
+        })
+      ),
+      prefetchTracksLyrics(allFinalRecs, { timeoutMs: 3500 }),
+    ]);
+
+    const finalizedAll = allFinalRecs.map((track, idx) => {
+      const resolvedPreview =
+        previewSettled[idx]?.status === 'fulfilled' ? previewSettled[idx].value : null;
+      return {
+        ...track,
+        previewUrl: track.previewUrl || resolvedPreview || null,
+        lyrics: lyricsList[idx] ?? null,
+      };
+    });
+
+    indoRecs = finalizedAll.slice(0, indoRecs.length);
+    intlRecs = finalizedAll.slice(indoRecs.length);
+
     const outliers = mergeCombinedOutliers(
-      statisticalOutliers,
+      effectiveStatisticalOutliers,
       aiResult.outliers,
       enrichedSourceTracks,
       dominantSubGenres
@@ -436,15 +492,16 @@ app.post('/api/recommend', recommendLimiter, async (req, res, next) => {
         analyzedTracks: tracks.length,
       },
       audioProfile: {
-        hasAudioProfile: audioProfile.hasAudioProfile,
-        sampleSize: audioProfile.sampleSize,
-        dominantArtists: audioProfile.dominantArtists,
+        hasAudioProfile: effectiveAudioProfile.hasAudioProfile,
+        isEstimated: Boolean(effectiveAudioProfile.isEstimated),
+        sampleSize: effectiveAudioProfile.sampleSize,
+        dominantArtists: effectiveAudioProfile.dominantArtists,
         dominantSubGenres,
         languageDistribution: {
           indonesia: indoTrackCount,
           internasional: intlTrackCount,
         },
-        centroid: audioProfile.centroid,
+        centroid: effectiveAudioProfile.centroid,
       },
       vibeAnalysis: {
         ...aiResult.vibeAnalysis,
@@ -471,6 +528,7 @@ app.use((err, _req, res, _next) => {
   }
 
   if (err instanceof AppError) {
+    console.warn(`[SoundSense API] ${err.statusCode} ${err.code}: ${err.message}`);
     return res.status(err.statusCode).json({
       error: err.message,
       code: err.code,
@@ -485,6 +543,14 @@ app.use((err, _req, res, _next) => {
 });
 
 export function startServer(port = PORT) {
+  const hasSpotify = Boolean(
+    process.env.SPOTIFY_CLIENT_ID?.trim() && process.env.SPOTIFY_CLIENT_SECRET?.trim()
+  );
+  const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
+  console.log(
+    `[SoundSense] Env check -> Spotify credentials: ${hasSpotify ? 'OK' : 'MISSING'}, Gemini API key: ${hasGemini ? 'OK' : 'MISSING'}`
+  );
+
   return app.listen(port, () => {
     console.log(`SoundSense backend running on http://localhost:${port}`);
   });

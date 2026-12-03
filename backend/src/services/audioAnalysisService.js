@@ -96,26 +96,35 @@ export async function fetchAudioFeaturesByIds(trackIds, fetchImpl = fetch) {
 
   await Promise.all(
     batches.map(async (batch) => {
-      try {
-        const url = `${RECCOBEATS_API_BASE}/audio-features?ids=${encodeURIComponent(
-          batch.join(',')
-        )}`;
-        const response = await fetchImpl(url, {
-          signal: AbortSignal.timeout(6000),
-        });
-        if (!response.ok) return;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const url = `${RECCOBEATS_API_BASE}/audio-features?ids=${encodeURIComponent(
+            batch.join(',')
+          )}`;
+          const response = await fetchImpl(url, {
+            signal: AbortSignal.timeout(6000),
+          });
+          if (response.status >= 500 && attempt === 0) {
+            await new Promise((r) => setTimeout(r, 350));
+            continue;
+          }
+          if (!response.ok) return;
 
-        const payload = await response.json().catch(() => null);
-        const items = Array.isArray(payload?.content) ? payload.content : [];
-        for (const item of items) {
-          const spotifyId = extractSpotifyTrackId(item?.href);
-          const normalized = normalizeFeatures(item);
-          if (spotifyId && normalized) {
-            featuresById.set(spotifyId, normalized);
+          const payload = await response.json().catch(() => null);
+          const items = Array.isArray(payload?.content) ? payload.content : [];
+          for (const item of items) {
+            const spotifyId = extractSpotifyTrackId(item?.href);
+            const normalized = normalizeFeatures(item);
+            if (spotifyId && normalized) {
+              featuresById.set(spotifyId, normalized);
+            }
+          }
+          return;
+        } catch {
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 350));
           }
         }
-      } catch {
-        // Ignore transient external audio-feature failures so playlist analysis still completes.
       }
     })
   );
@@ -379,4 +388,106 @@ export function detectStatisticalOutliers(tracks, featuresById, profile) {
   return scored
     .sort((a, b) => b.rmsZScore - a.rmsZScore || a.similarityScore - b.similarityScore)
     .slice(0, maxOutliers);
+}
+
+const GENRE_ARCHETYPE_TABLE = [
+  { match: /shoegaze|nu gaze|dreamgaze|blackgaze/i, f: { energy: 0.72, valence: 0.31, danceability: 0.35, acousticness: 0.09, instrumentalness: 0.42, tempo: 118 } },
+  { match: /dream pop|ethereal|slowcore|ambient pop/i, f: { energy: 0.52, valence: 0.36, danceability: 0.44, acousticness: 0.32, instrumentalness: 0.28, tempo: 108 } },
+  { match: /acoustic|folk|ballad|singer-songwriter|sentimental/i, f: { energy: 0.36, valence: 0.42, danceability: 0.46, acousticness: 0.74, instrumentalness: 0.04, tempo: 96 } },
+  { match: /chanson|bolero|cancion|traditional pop|adult contemporary/i, f: { energy: 0.44, valence: 0.43, danceability: 0.46, acousticness: 0.58, instrumentalness: 0.03, tempo: 110 } },
+  { match: /lo-fi|chillhop|chill|downtempo|bedroom pop/i, f: { energy: 0.42, valence: 0.45, danceability: 0.62, acousticness: 0.54, instrumentalness: 0.22, tempo: 92 } },
+  { match: /jazz|bossa|neo soul|soul|r&b/i, f: { energy: 0.48, valence: 0.50, danceability: 0.64, acousticness: 0.46, instrumentalness: 0.08, tempo: 98 } },
+  { match: /disco|house|edm|eurodance|dance-pop|dance pop|electropop|synth/i, f: { energy: 0.82, valence: 0.72, danceability: 0.78, acousticness: 0.08, instrumentalness: 0.06, tempo: 124 } },
+  { match: /pop punk|punk|metal|hardcore|garage/i, f: { energy: 0.88, valence: 0.52, danceability: 0.45, acousticness: 0.04, instrumentalness: 0.05, tempo: 152 } },
+  { match: /hip hop|rap|trap|boom bap/i, f: { energy: 0.66, valence: 0.52, danceability: 0.76, acousticness: 0.16, instrumentalness: 0.02, tempo: 96 } },
+  { match: /indie rock|post-punk|post punk|britpop|rock/i, f: { energy: 0.70, valence: 0.49, danceability: 0.52, acousticness: 0.16, instrumentalness: 0.08, tempo: 124 } },
+  { match: /indie|pop/i, f: { energy: 0.58, valence: 0.54, danceability: 0.60, acousticness: 0.34, instrumentalness: 0.04, tempo: 112 } },
+];
+
+function deterministicTrackHash(seedText) {
+  let hash = 2166136261;
+  const str = String(seedText ?? '');
+  for (let i = 0; i < str.length; i += 1) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) / 4294967295;
+}
+
+export function estimateTrackAudioFeatures(
+  { title = '', artist = '', subGenre = '', durationMs = null } = {},
+  referenceCentroid = null
+) {
+  const genreStr = String(subGenre ?? '');
+  const matched = GENRE_ARCHETYPE_TABLE.find((entry) => entry.match.test(genreStr));
+  const base = matched?.f ?? referenceCentroid ?? {
+    energy: 0.55,
+    valence: 0.48,
+    danceability: 0.54,
+    acousticness: 0.32,
+    instrumentalness: 0.06,
+    tempo: 112,
+  };
+
+  // Blend genre archetype with AI/playlist reference centroid when genres align.
+  const blend = matched && referenceCentroid ? 0.25 : 0;
+  const h1 = deterministicTrackHash(`${title}::${artist}`);
+  const h2 = deterministicTrackHash(`${artist}::${subGenre}::${durationMs ?? 0}`);
+  const jitterA = (h1 - 0.5) * 0.09;
+  const jitterB = (h2 - 0.5) * 0.09;
+  const tempoJitter = Math.round((h1 - 0.5) * 14);
+
+  return {
+    energy: Number(clamp(base.energy * (1 - blend) + (referenceCentroid?.energy ?? base.energy) * blend + jitterA, 0.05, 0.98).toFixed(2)),
+    valence: Number(clamp(base.valence * (1 - blend) + (referenceCentroid?.valence ?? base.valence) * blend + jitterB, 0.05, 0.96).toFixed(2)),
+    danceability: Number(clamp(base.danceability * (1 - blend) + (referenceCentroid?.danceability ?? base.danceability) * blend - jitterA * 0.6, 0.12, 0.95).toFixed(2)),
+    acousticness: Number(clamp(base.acousticness * (1 - blend) + (referenceCentroid?.acousticness ?? base.acousticness) * blend - jitterB * 0.7, 0.01, 0.97).toFixed(2)),
+    instrumentalness: Number(clamp(base.instrumentalness ?? 0.05, 0, 0.95).toFixed(2)),
+    tempo: clamp(Math.round((base.tempo * (1 - blend)) + ((referenceCentroid?.tempo ?? base.tempo) * blend) + tempoJitter), 60, 196),
+  };
+}
+
+export function ensureAudioProfileWithFallback({
+  tracks,
+  featuresById,
+  rawProfile,
+  classByTrackNumber = new Map(),
+  aiEstimatedCentroid = null,
+  dominantSubGenres = [],
+}) {
+  const fallbackGenre = dominantSubGenres[0] || '';
+  const refCentroid = normalizeFeatures(aiEstimatedCentroid) ?? rawProfile?.centroid ?? null;
+
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i];
+    const key = track.id || `idx-${i + 1}`;
+    if (!track.id) {
+      track.id = key;
+    }
+    if (!featuresById.has(track.id)) {
+      const subGenre = classByTrackNumber.get(i + 1)?.subGenre || track.subGenre || fallbackGenre;
+      featuresById.set(
+        track.id,
+        estimateTrackAudioFeatures(
+          {
+            title: track.title,
+            artist: track.artist,
+            subGenre,
+            durationMs: track.durationMs,
+          },
+          refCentroid
+        )
+      );
+    }
+  }
+
+  if (rawProfile?.hasAudioProfile) {
+    return { ...rawProfile, isEstimated: false };
+  }
+
+  const estimatedProfile = computePlaylistAudioProfile(tracks, featuresById);
+  return {
+    ...estimatedProfile,
+    isEstimated: true,
+  };
 }

@@ -54,12 +54,25 @@ function normalizeLyricsPayload(entry) {
   };
 }
 
+const EMPTY_LYRICS = { plainLyrics: null, syncedLyrics: null, instrumental: false };
+
+function withTimeout(promise, timeoutMs, fallbackValue = EMPTY_LYRICS) {
+  let timerId;
+  const timeoutPromise = new Promise((resolve) => {
+    timerId = setTimeout(() => resolve(fallbackValue), timeoutMs);
+  });
+
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    clearTimeout(timerId);
+  });
+}
+
 async function fetchLrcLibJson(url) {
   const response = await fetch(url, {
     headers: {
       'User-Agent': USER_AGENT,
     },
-    signal: AbortSignal.timeout(6000),
+    signal: AbortSignal.timeout(3200),
   });
 
   if (!response.ok) {
@@ -136,4 +149,24 @@ export async function getTrackLyrics({ title, artist, fetchImpl }) {
   const emptyResult = { plainLyrics: null, syncedLyrics: null, instrumental: false };
   if (!fetchImpl) setCachedLyrics(cacheKey, emptyResult);
   return emptyResult;
+}
+
+export async function prefetchTracksLyrics(tracks, { timeoutMs = 3500 } = {}) {
+  if (!Array.isArray(tracks) || tracks.length === 0) {
+    return [];
+  }
+
+  const settled = await Promise.allSettled(
+    tracks.map((track) =>
+      withTimeout(
+        getTrackLyrics({ title: track?.title, artist: track?.artist }),
+        timeoutMs,
+        EMPTY_LYRICS
+      )
+    )
+  );
+
+  return settled.map((entry) =>
+    entry.status === 'fulfilled' && entry.value ? entry.value : EMPTY_LYRICS
+  );
 }

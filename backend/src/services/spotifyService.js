@@ -13,6 +13,23 @@ let cachedToken = {
 };
 let inFlightTokenPromise = null;
 
+const TRANSIENT_HTTP_STATUSES = new Set([500, 502, 503, 504]);
+const trackMetadataCache = new Map();
+const MAX_TRACK_CACHE_SIZE = 1000;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function rememberTrackMetadata(trackId, trackObj) {
+  if (!trackId || !trackObj) return;
+  if (trackMetadataCache.size >= MAX_TRACK_CACHE_SIZE) {
+    const oldestKey = trackMetadataCache.keys().next().value;
+    if (oldestKey) trackMetadataCache.delete(oldestKey);
+  }
+  trackMetadataCache.set(trackId, trackObj);
+}
+
 export function extractPlaylistId(playlistUrl) {
   if (typeof playlistUrl !== 'string' || !playlistUrl.trim()) {
     throw new AppError(400, 'INVALID_PLAYLIST_URL', 'Link playlist Spotify wajib diisi.');
@@ -65,17 +82,48 @@ async function fetchClientCredentialsToken() {
   }
 
   const credentials = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
-  const response = await fetch(SPOTIFY_TOKEN_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Basic ${credentials}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: 'grant_type=client_credentials',
-  });
+  let response = null;
+  let lastFetchError = null;
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      response = await fetch(SPOTIFY_TOKEN_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${credentials}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: 'grant_type=client_credentials',
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (!TRANSIENT_HTTP_STATUSES.has(response.status) || attempt === 2) {
+        break;
+      }
+      console.warn(
+        `[Spotify Auth] Token endpoint returned HTTP ${response.status} (attempt ${attempt + 1}/3), retrying...`
+      );
+    } catch (err) {
+      lastFetchError = err;
+      if (attempt === 2) break;
+      console.warn(
+        `[Spotify Auth] Network error requesting token (attempt ${attempt + 1}/3): ${err.message}`
+      );
+    }
+    await sleep(attempt === 0 ? 400 : 1000);
+  }
+
+  if (!response) {
+    throw new AppError(
+      502,
+      'SPOTIFY_AUTH_FAILED',
+      `Gagal menghubungi server autentikasi Spotify: ${lastFetchError?.message || 'timeout'}.`
+    );
+  }
 
   if (response.status === 429) {
     const retryAfter = response.headers.get('retry-after');
+    console.warn(`[Spotify Auth] Rate limited (429), retry-after=${retryAfter ?? 'n/a'}`);
     throw new AppError(
       429,
       'SPOTIFY_RATE_LIMITED',
@@ -85,6 +133,7 @@ async function fetchClientCredentialsToken() {
 
   if (!response.ok) {
     const detail = await response.text().catch(() => '');
+    console.error(`[Spotify Auth] HTTP ${response.status}: ${detail.slice(0, 240)}`);
     throw new AppError(
       502,
       'SPOTIFY_AUTH_FAILED',
@@ -117,17 +166,70 @@ async function getAccessToken() {
   return inFlightTokenPromise;
 }
 
-async function spotifyFetch(path, { allowRetryOnAuth = true } = {}) {
+async function spotifyFetch(path, { allowRetryOnAuth = true, maxRetries = 2 } = {}) {
   const token = await getAccessToken();
-  const response = await fetch(`${SPOTIFY_API_BASE}${path}`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-  });
+  let response = null;
+  let lastNetError = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      response = await fetch(`${SPOTIFY_API_BASE}${path}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (TRANSIENT_HTTP_STATUSES.has(response.status) && attempt < maxRetries) {
+        console.warn(
+          `[Spotify API] ${path} -> HTTP ${response.status} (attempt ${attempt + 1}/${maxRetries + 1}), retrying...`
+        );
+        await sleep(attempt === 0 ? 400 : 1000);
+        continue;
+      }
+
+      if (response.status === 429 && attempt < maxRetries) {
+        const retryAfterSec = Number.parseInt(response.headers.get('retry-after') ?? '', 10);
+        if (!Number.isNaN(retryAfterSec) && retryAfterSec <= 4) {
+          console.warn(`[Spotify API] ${path} -> HTTP 429, waiting ${retryAfterSec}s...`);
+          await sleep(retryAfterSec * 1000);
+          continue;
+        }
+      }
+
+      break;
+    } catch (err) {
+      lastNetError = err;
+      if (attempt < maxRetries) {
+        console.warn(
+          `[Spotify API] ${path} -> network error (${err.message}), retrying (${attempt + 1}/${maxRetries + 1})...`
+        );
+        await sleep(attempt === 0 ? 400 : 1000);
+        continue;
+      }
+    }
+  }
+
+  if (!response) {
+    console.error(`[Spotify API] ${path} -> unreachable: ${lastNetError?.message || 'timeout'}`);
+    throw new AppError(
+      502,
+      'SPOTIFY_UPSTREAM_ERROR',
+      'Koneksi ke Spotify API sedang gangguan sementara.'
+    );
+  }
 
   if (response.status === 401 && allowRetryOnAuth) {
     cachedToken = { value: null, expiresAt: 0 };
-    return spotifyFetch(path, { allowRetryOnAuth: false });
+    return spotifyFetch(path, { allowRetryOnAuth: false, maxRetries });
+  }
+
+  if (!response.ok) {
+    const rawErrText = await response.clone().text().catch(() => '');
+    const compactDetail = rawErrText.replace(/\s+/g, ' ').trim().slice(0, 200);
+    console.warn(
+      `[Spotify API] GET ${path} -> HTTP ${response.status}${compactDetail ? ` | ${compactDetail}` : ''}`
+    );
   }
 
   if (response.status === 401) {
@@ -299,23 +401,51 @@ async function fetchTrackCoverViaOembed(trackId) {
   }
 }
 
+const VISIBLE_COVER_ENRICH_LIMIT = 30;
+
 async function enrichEmbedTracks(embedTracks) {
-  // Single-track GET /v1/tracks/{id} remains accessible even when /playlists/{id}/tracks returns 403.
-  return mapWithConcurrency(embedTracks, 8, async (track) => {
+  let spotifyDegraded = false;
+
+  return mapWithConcurrency(embedTracks, 4, async (track, index) => {
     if (!track.id) {
       return track;
     }
 
-    try {
-      const apiTrack = normalizeTrack(await spotifyFetch(`/tracks/${track.id}`));
-      if (apiTrack) {
-        return {
-          ...apiTrack,
-          previewUrl: apiTrack.previewUrl ?? track.previewUrl,
-        };
+    const cached = trackMetadataCache.get(track.id);
+    if (cached) {
+      return {
+        ...cached,
+        previewUrl: cached.previewUrl ?? track.previewUrl,
+      };
+    }
+
+    // Only enrich cover/album metadata for the visible first 30 tracks to prevent 100-request bursts.
+    if (index >= VISIBLE_COVER_ENRICH_LIMIT) {
+      return track;
+    }
+
+    if (!spotifyDegraded) {
+      try {
+        const apiTrack = normalizeTrack(
+          await spotifyFetch(`/tracks/${track.id}`, { maxRetries: 1 })
+        );
+        if (apiTrack) {
+          rememberTrackMetadata(track.id, apiTrack);
+          return {
+            ...apiTrack,
+            previewUrl: apiTrack.previewUrl ?? track.previewUrl,
+          };
+        }
+      } catch (err) {
+        if (
+          err instanceof AppError &&
+          (err.code === 'SPOTIFY_UPSTREAM_ERROR' ||
+            err.code === 'SPOTIFY_RATE_LIMITED' ||
+            err.code === 'SPOTIFY_AUTH_FAILED')
+        ) {
+          spotifyDegraded = true;
+        }
       }
-    } catch {
-      // Fall back to unauthenticated oEmbed thumbnail if track lookup fails.
     }
 
     const oembedCover = await fetchTrackCoverViaOembed(track.id);
@@ -394,12 +524,35 @@ export function parseEmbedPlaylistHtml(html, playlistId) {
 }
 
 async function fetchPlaylistFromEmbed(playlistId) {
-  const response = await fetch(`${SPOTIFY_EMBED_BASE}/${playlistId}`, {
-    headers: {
-      'User-Agent': BROWSER_USER_AGENT,
-      'Accept-Language': 'en-US,en;q=0.9',
-    },
-  });
+  let response = null;
+  let lastError = null;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      response = await fetch(`${SPOTIFY_EMBED_BASE}/${playlistId}`, {
+        headers: {
+          'User-Agent': BROWSER_USER_AGENT,
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+        signal: AbortSignal.timeout(9000),
+      });
+      if (!TRANSIENT_HTTP_STATUSES.has(response.status) || attempt === 1) {
+        break;
+      }
+    } catch (err) {
+      lastError = err;
+      if (attempt === 1) break;
+    }
+    await sleep(450);
+  }
+
+  if (!response) {
+    throw new AppError(
+      502,
+      'SPOTIFY_EMBED_UPSTREAM_ERROR',
+      `Gagal menghubungi halaman publik playlist Spotify: ${lastError?.message || 'timeout'}.`
+    );
+  }
 
   if (response.status === 404) {
     throw new AppError(
@@ -428,6 +581,9 @@ async function fetchPlaylistFromEmbed(playlistId) {
 
   const html = await response.text();
   const { playlistInfo, rawTracks } = parseEmbedPlaylistHtml(html, playlistId);
+  console.info(
+    `[Spotify Embed Fallback] Loaded playlist "${playlistInfo.name}" (${rawTracks.length} tracks)`
+  );
   const tracks = await enrichEmbedTracks(rawTracks);
 
   return {
@@ -437,12 +593,18 @@ async function fetchPlaylistFromEmbed(playlistId) {
 }
 
 function shouldUseEmbedFallback(error) {
-  return (
-    error instanceof AppError &&
-    ['SPOTIFY_FORBIDDEN', 'SPOTIFY_UNAUTHORIZED', 'SPOTIFY_AUTH_FAILED', 'PLAYLIST_NOT_FOUND'].includes(
-      error.code
-    )
-  );
+  if (!(error instanceof AppError)) {
+    return true;
+  }
+
+  return [
+    'SPOTIFY_FORBIDDEN',
+    'SPOTIFY_UNAUTHORIZED',
+    'SPOTIFY_AUTH_FAILED',
+    'PLAYLIST_NOT_FOUND',
+    'SPOTIFY_UPSTREAM_ERROR',
+    'SPOTIFY_RATE_LIMITED',
+  ].includes(error.code);
 }
 
 export async function getPlaylistWithTracks(playlistId) {
@@ -492,7 +654,7 @@ export async function getPlaylistWithTracks(playlistId) {
   }
 }
 
-async function fetchItunesPreviewUrl(title, artist) {
+async function fetchItunesTrackCandidate(title, artist, timeoutMs = 3400) {
   const queryTerms = [`${title} ${artist}`];
   const primaryArtist = String(artist ?? '').split(',')[0]?.trim();
   if (primaryArtist && primaryArtist !== artist) {
@@ -502,35 +664,73 @@ async function fetchItunesPreviewUrl(title, artist) {
   for (const term of queryTerms) {
     try {
       const url = `${ITUNES_SEARCH_BASE}?term=${encodeURIComponent(term)}&media=music&limit=1`;
-      const response = await fetch(url, { signal: AbortSignal.timeout(4500) });
+      const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
       if (!response.ok) {
         continue;
       }
       const data = await response.json();
-      const previewUrl = data?.results?.[0]?.previewUrl;
-      if (typeof previewUrl === 'string' && previewUrl.startsWith('http')) {
-        return previewUrl;
-      }
+      const hit = data?.results?.[0];
+      if (!hit || !hit.trackName) continue;
+
+      const rawArt = typeof hit.artworkUrl100 === 'string' ? hit.artworkUrl100 : null;
+      const highResCover = rawArt ? rawArt.replace(/100x100bb/i, '600x600bb') : null;
+      const previewUrl =
+        typeof hit.previewUrl === 'string' && hit.previewUrl.startsWith('http')
+          ? hit.previewUrl
+          : null;
+
+      return {
+        id: hit.trackId ? `itunes-${hit.trackId}` : null,
+        artistId: null,
+        title: hit.trackName,
+        artist: hit.artistName || artist,
+        album: hit.collectionName || '',
+        coverUrl: highResCover,
+        spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(`${hit.trackName} ${hit.artistName || artist}`)}`,
+        previewUrl,
+        releaseYear: parseReleaseYear(hit.releaseDate),
+        durationMs: typeof hit.trackTimeMillis === 'number' ? hit.trackTimeMillis : null,
+      };
     } catch {
-      // Ignore transient iTunes lookup errors so recommendation matching never fails.
+      // Ignore transient iTunes lookup errors.
     }
   }
 
   return null;
 }
 
+export async function fetchItunesPreviewUrl(title, artist, timeoutMs = 3400) {
+  const candidate = await fetchItunesTrackCandidate(title, artist, timeoutMs);
+  return candidate?.previewUrl ?? null;
+}
+
 async function searchSingleTrack(title, artist) {
-  const strictQuery = encodeURIComponent(`track:${title} artist:${artist}`);
-  const strictResult = await spotifyFetch(`/search?q=${strictQuery}&type=track&limit=1`);
-  const strictTrack = normalizeTrack(strictResult.tracks?.items?.[0]);
-  if (strictTrack) {
-    return strictTrack;
+  try {
+    const strictQuery = encodeURIComponent(`track:${title} artist:${artist}`);
+    const strictResult = await spotifyFetch(`/search?q=${strictQuery}&type=track&limit=1`, {
+      maxRetries: 1,
+    });
+    const strictTrack = normalizeTrack(strictResult.tracks?.items?.[0]);
+    if (strictTrack) {
+      return strictTrack;
+    }
+
+    // Fallback to free-text search when punctuation or featured artists prevent exact field matches.
+    const looseQuery = encodeURIComponent(`${title} ${artist}`);
+    const looseResult = await spotifyFetch(`/search?q=${looseQuery}&type=track&limit=1`, {
+      maxRetries: 1,
+    });
+    const looseTrack = normalizeTrack(looseResult.tracks?.items?.[0]);
+    if (looseTrack) {
+      return looseTrack;
+    }
+  } catch (err) {
+    console.warn(
+      `[Spotify Search Fallback] Spotify search unavailable for "${title}" - "${artist}" (${err.code || err.message}), falling back to iTunes metadata.`
+    );
   }
 
-  // Fallback to free-text search when punctuation or featured artists prevent exact field matches.
-  const looseQuery = encodeURIComponent(`${title} ${artist}`);
-  const looseResult = await spotifyFetch(`/search?q=${looseQuery}&type=track&limit=1`);
-  return normalizeTrack(looseResult.tracks?.items?.[0]);
+  return fetchItunesTrackCandidate(title, artist);
 }
 
 async function mapWithConcurrency(items, concurrency, mapper) {
@@ -584,11 +784,13 @@ export async function enrichRecommendations(
     audioProfile = null,
     dominantSubGenres = [],
     fetchFeaturesFn = null,
+    estimateFeaturesFn = null,
     scoreFn = null,
     subGenreAlignFn = null,
     classifyLangFn = null,
     artistMetaByName = new Map(),
     targetLanguage = null,
+    deferPreviewLookup = false,
   } = {}
 ) {
   const seenIds = new Set(sourceTracks.map((track) => track.id).filter(Boolean));
@@ -596,17 +798,16 @@ export async function enrichRecommendations(
     sourceTracks.map((track) => buildTrackKey(track.title, track.artist))
   );
 
-  const enrichedCandidates = await mapWithConcurrency(
-    aiRecommendations,
-    5,
-    async (item) => {
-      try {
+  const settledCandidates = await Promise.allSettled(
+    (aiRecommendations ?? []).map(async (item) => {
+      const lookupPromise = (async () => {
         const matched = await searchSingleTrack(item.title, item.artist);
         if (!matched) {
           return null;
         }
         const previewUrl =
-          matched.previewUrl || (await fetchItunesPreviewUrl(matched.title, matched.artist));
+          matched.previewUrl ||
+          (deferPreviewLookup ? null : await fetchItunesPreviewUrl(matched.title, matched.artist, 3400));
         return {
           ...matched,
           previewUrl,
@@ -614,10 +815,18 @@ export async function enrichRecommendations(
           aiLanguage: item.language || null,
           reason: item.reason,
         };
-      } catch {
-        return null;
-      }
-    }
+      })();
+
+      let timerId;
+      const timeoutPromise = new Promise((resolve) => {
+        timerId = setTimeout(() => resolve(null), 4000);
+      });
+      return Promise.race([lookupPromise, timeoutPromise]).finally(() => clearTimeout(timerId));
+    })
+  );
+
+  const enrichedCandidates = settledCandidates.map((res) =>
+    res.status === 'fulfilled' ? res.value : null
   );
 
   const uniqueCandidates = [];
@@ -659,7 +868,22 @@ export async function enrichRecommendations(
       continue;
     }
 
-    const features = track.id ? featuresById.get(track.id) : null;
+    const realFeatures =
+      track.id && !String(track.id).startsWith('itunes-') ? featuresById.get(track.id) : null;
+    const features =
+      realFeatures ||
+      (estimateFeaturesFn
+        ? estimateFeaturesFn(
+            {
+              title: track.title,
+              artist: track.artist,
+              subGenre: track.subGenre || dominantSubGenres[0] || '',
+              durationMs: track.durationMs,
+            },
+            audioProfile?.centroid ?? null
+          )
+        : null);
+
     let baseScore = 76;
     if (features && scoreFn && audioProfile?.hasAudioProfile) {
       const metrics = scoreFn(features, audioProfile);
